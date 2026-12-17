@@ -1,75 +1,104 @@
 # ForgeCheck
 
-See what went missing when you moved a repository from GitHub to Forgejo or Codeberg. ForgeCheck runs locally and compares the two repositories using Git and read-only HTTP requests.
+Verify what survived a move from GitHub to Forgejo or Codeberg. ForgeCheck compares repository data, produces a cutover report, and works locally with read-only access to both forges.
 
-## Download
+## Try the demo
 
-Get the Windows, macOS, or Linux archive from the [latest release](https://github.com/yashvardhan24101-source/ForgeCheck/releases/latest). Extract it and run the demo below. Git is required for live comparisons.
-
-## Build and run
-
-You need Go 1.23 or newer. Live comparisons also need Git on your PATH.
+Get an archive from the [GitHub releases page](https://github.com/yashvardhan24101-source/ForgeCheck/releases) or build from this checkout with Go 1.23 or newer.
 
 ```sh
 go build -o forgecheck .
-./forgecheck compare https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO
+./forgecheck demo --markdown
 ```
 
-On Windows PowerShell, build with `go build -o forgecheck.exe .` and use `.\forgecheck.exe` for the commands below. For self-hosted Forgejo, pass the repository's normal web URL. HTTPS is required except for loopback development instances.
+On PowerShell, build with `go build -o forgecheck.exe .` and run `.\forgecheck.exe demo --markdown`. The v0.2 demo works offline without Git or credentials. It returns exit code `1` for the planted differences. The report links GitHub PR #18 to Forgejo PR #4 and identifies GitHub comment 502 as missing from the destination discussion. Both PRs are merged, so checking only the PR count or state would miss the loss.
 
-### Demo
+## Compare a migration
 
-Run this without accounts, Git, or a network connection. The demo compares two synthetic repositories and returns exit code `1` because their differences are intentional.
+Git must be on your PATH for live comparisons. Pass the normal repository web URLs. HTTPS is required except for loopback development instances. Put flags before URLs.
 
 ```sh
-./forgecheck demo
-```
-
-```text
-ForgeCheck demo (synthetic repositories)
-github.com/example/atlas -> codeberg.org/example/atlas
-Asset check: name and SHA-256
-CHANGED asset "v1.0.0/atlas-linux.zip" — SHA-256 differs
-MISSING asset "v1.0.0/checksums.txt" — absent from the Forgejo release
-MISSING comment "#7 \"Document installation\"" — GitHub comment 104 has no body match on Forgejo #2
-MISSING ref "refs/heads/maintenance" — absent from Forgejo
-4 difference(s) found.
-```
-
-## What it checks
-
-- **Branches and tags.** Compares published ref names and object IDs. An annotated tag's object ID is compared directly.
-- **Open and closed issues.** Matches a unique normalized title and body across repositories, even if the issue number changed. Compares open or closed state. Duplicate content or the same title with different content is reported as unverified.
-- **Issue comments.** Checks whether all source comment bodies appear in the matched destination thread, including repeated copies. Matching ignores leading and trailing whitespace and line-ending differences. Rewritten text can appear missing. Comment authors, timestamps, and ordering are outside the comparison.
-- **Published releases and attached files.** Matches releases by tag and attachments by filename. The default compares file sizes. Use `--hash-assets` to stream both downloads and compare SHA-256, including same-size files.
-
-This is a source-to-destination check. Extra destination items are allowed. Pull requests and reviews, Git LFS file contents, wikis, labels, permissions, Actions, and package registries are outside the first release. Run after the import finishes and while both repositories are quiet. A clean report covers the checks listed above.
-
-## JSON output and credentials
-
-```sh
+./forgecheck compare --markdown https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO > cutover.md
 ./forgecheck compare --json --hash-assets --timeout 10m https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO
 ```
 
-Use flags before the repository URLs. The default overall timeout is five minutes. Hashing downloads both copies of every matched attachment, so allow time and bandwidth for large releases.
+| Check | Coverage |
+| --- | --- |
+| Git refs | Compares source branch and tag object IDs. An annotated tag's object ID is compared directly. |
+| Issues and PRs | Matches a unique normalized title and body or an explicit number mapping. Compares state, including merged versus closed without merging for PRs, plus the head commit and base branch when both forges provide them. |
+| Discussion | Compares top-level comment bodies, including repeated copies. Leading and trailing whitespace and line endings are normalized. Rewrites can appear missing. Review summaries, inline review anchors, authors, timestamps, and ordering are outside this check. |
+| Releases | Matches published releases by tag and uploaded assets by filename. The default compares sizes. `--hash-assets` streams both matched assets and compares SHA-256. |
+| Git LFS | Opt in with `--lfs availability` or `--lfs hash`. See scope below. |
 
-Public repositories normally work anonymously. Set `GITHUB_TOKEN` and `FORGEJO_TOKEN` in the environment for API access or higher rate limits. Use read-only repository access. Git uses its own configured credential helper for private refs. Some private Forgejo instances require a web session to download attachments, in which case the hash check reports the file as unverified. The CLI does not retry rate limits. Rerun when the limit resets.
+Extra destination items are allowed. The Markdown and JSON summaries count compared records and findings. A record can yield more than one finding. A child check may have no items to compare if the parent record is missing. Run while both repos are quiet and after the import has finished.
+
+### Map issue and PR numbers explicitly
+
+Use `--map numbers.json` with `compare` or `verify` when a rewritten title or body makes automatic matching uncertain. Keys are GitHub numbers and values are Forgejo numbers. The file must map each destination number at most once per kind. A mapping pairs the records and still reports any content differences.
+
+```json
+{"issues":{"7":2},"pulls":{"18":4}}
+```
+
+## Check multiple mirrors
+
+List explicit pairs in a JSON file such as `mirrors.json`. Each pair may supply a `mapping` for a full audit or `refs` for a refs-only check.
+
+```json
+{
+  "repositories": [
+    {
+      "source": "https://github.com/OWNER/PROJECT",
+      "target": "https://codeberg.org/OWNER/PROJECT",
+      "refs": ["refs/heads/main"]
+    }
+  ]
+}
+```
+
+```sh
+./forgecheck batch --refs-only --markdown mirrors.json
+./forgecheck compare --refs-only --direction forgejo-to-github --ref refs/heads/main https://github.com/OWNER/PROJECT https://codeberg.org/OWNER/PROJECT
+```
+
+The default authority is GitHub. `--direction forgejo-to-github` makes Forgejo authoritative for refs-only scans. Each pair's `refs` overrides the repeated CLI `--ref` list. An empty list checks every branch and tag on the authoritative side. Drift means missing or different refs. The check does not infer commit ancestry or wait for an expected sync lag.
+
+Run the batch command on your existing cron or CI schedule. In GitHub Actions, upload the report with an `if: always()` artifact step to keep evidence when differences cause exit code 1. Batch output includes every pair, including malformed or inaccessible pairs, and the highest exit code determines the run result.
+
+## Inspect Git LFS files
+
+```sh
+./forgecheck compare --lfs availability https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO
+./forgecheck compare --lfs hash --lfs-ref refs/tags/v1.0.0 https://github.com/OWNER/REPO https://codeberg.org/OWNER/REPO
+```
+
+ForgeCheck fetches one source Git tree into a temporary bare repository and scans it for LFS pointers. The default is the source's default branch tip. It deduplicates objects by SHA-256 and reports an example path. Availability mode checks whether Forgejo offers a download for each object. Hash mode retrieves the destination bytes and verifies them against the source pointer. Repository-level access errors are unverified. Per-object missing or gone responses are reported as missing. The check covers the selected tree, and uses the standard HTTPS LFS endpoint rather than custom LFS servers or historical traversal.
+
+Public LFS objects may work anonymously. To use username-and-token authentication for the destination LFS endpoint, set `FORGEJO_LFS_USER` with `FORGEJO_TOKEN`. Allow enough time and bandwidth for hash mode.
+
+## Save a source baseline
+
+```sh
+./forgecheck capture --out before.json https://github.com/OWNER/REPO
+./forgecheck verify --markdown before.json https://codeberg.org/OWNER/REPO
+```
+
+Capture before cutover and verify later without contacting GitHub. The baseline records its schema and capture interval, refs, discussion digests, issue and PR identifiers and states, and release inventory. Add `--hash-assets` to capture release asset digests. Verification uses the saved asset comparison mode. Raw issue and comment text, tokens, and asset download URLs are omitted. Ref names, release and asset names, IDs, and content digests still warrant private handling.
+
+Capture requires all supported reads to succeed and checks that source refs stayed stable during the scan. Capture is an audit inventory from a time interval. Work against a quiet source, since metadata can change without a ref moving. Baselines exclude LFS and never overwrite an existing file.
+
+## Credentials and exit codes
+
+Set `GITHUB_TOKEN` and `FORGEJO_TOKEN` as needed for read-only API access. Git uses its configured credential helper for private Git refs. Some private Forgejo instances require a browser session for release downloads, which the CLI reports as unverified. The default overall timeout is five minutes. ForgeCheck honors applicable retry/reset headers within a per-request wait budget of 30 seconds and an overall timeout. Larger waits appear as unverified with a retry time.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | No differences in the checks performed |
-| `1` | Comparison completed and found missing or changed items |
-| `2` | Invalid command or incomplete comparison. Inspect the unverified items and rerun. |
+| `0` | Completed without differences in scope |
+| `1` | Completed and found differences |
+| `2` | Invalid input, failed capture, or incomplete verification |
 
-A report treats read failures as unverified rather than missing. Successful checks still appear alongside an incomplete one. Repository names, asset names, and issue titles can appear in output, so review reports from private repositories before sharing.
+A clean report covers the checks listed above. Wikis, labels, permissions, Actions, package registries, and review-thread anchoring are outside v0.2. Review private reports before sharing.
 
 ## Develop
 
-See [Contributing](CONTRIBUTING.md) for the local checks and starter issues.
-
-```sh
-go test ./...
-go vet ./...
-```
-
-The tests use local HTTP fixtures. Good first contributions include reproducible examples of issue normalization, additional pagination cases, and test coverage against another Forgejo version. Use synthetic issue text and attachment data in fixtures.
+Run `go test ./...`, `go vet ./...`, and `go build ./...`. The automated tests use local HTTP and Git fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md) for ways to help.

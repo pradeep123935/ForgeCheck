@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"sort"
@@ -9,16 +10,19 @@ import (
 )
 
 type Issue struct {
-	Number int            `json:"number"`
-	Title  string         `json:"title"`
-	Body   string         `json:"body"`
-	State  string         `json:"state"`
-	Pull   map[string]any `json:"pull_request"`
+	Number      int            `json:"number"`
+	Title       string         `json:"title"`
+	Body        string         `json:"body"`
+	State       string         `json:"state"`
+	Pull        map[string]any `json:"pull_request"`
+	TitleDigest string         `json:"title_digest,omitempty"`
+	BodyDigest  string         `json:"body_digest,omitempty"`
 }
 
 type Comment struct {
-	ID   int64  `json:"id"`
-	Body string `json:"body"`
+	ID         int64  `json:"id"`
+	Body       string `json:"body"`
+	BodyDigest string `json:"body_digest,omitempty"`
 }
 
 type Asset struct {
@@ -39,6 +43,7 @@ type repository interface {
 	name() string
 	refs(context.Context) (map[string]string, error)
 	issues(context.Context) ([]Issue, error)
+	pulls(context.Context) ([]Pull, error)
 	comments(context.Context, int) ([]Comment, error)
 	releases(context.Context) ([]Release, error)
 	assets(context.Context, Release) ([]Asset, error)
@@ -46,26 +51,58 @@ type repository interface {
 }
 
 type Finding struct {
-	Status string `json:"status"`
-	Kind   string `json:"kind"`
-	Item   string `json:"item"`
-	Detail string `json:"detail"`
+	Status    string `json:"status"`
+	Kind      string `json:"kind"`
+	Item      string `json:"item"`
+	Detail    string `json:"detail"`
+	SourceURL string `json:"source_url,omitempty"`
+	TargetURL string `json:"target_url,omitempty"`
 }
 
 type Report struct {
-	Source     string    `json:"source"`
-	Target     string    `json:"target"`
-	Demo       bool      `json:"demo,omitempty"`
-	Complete   bool      `json:"complete"`
-	AssetCheck string    `json:"asset_check"`
-	Findings   []Finding `json:"findings"`
+	Source     string              `json:"source"`
+	Target     string              `json:"target"`
+	Demo       bool                `json:"demo,omitempty"`
+	Complete   bool                `json:"complete"`
+	AssetCheck string              `json:"asset_check"`
+	Findings   []Finding           `json:"findings"`
+	Coverage   map[string]Coverage `json:"coverage"`
+	Baseline   *baselineInfo       `json:"baseline,omitempty"`
+}
+
+type Coverage struct {
+	Scope      string `json:"scope"`
+	Compared   int    `json:"compared"`
+	Missing    int    `json:"missing"`
+	Changed    int    `json:"changed"`
+	Unverified int    `json:"unverified"`
 }
 
 func (r *Report) add(status, kind, item, detail string) {
+	r.evidence(status, kind, item, detail, "", "")
+}
+
+func (r *Report) evidence(status, kind, item, detail, sourceURL, targetURL string) {
+	c := r.Coverage[kind]
+	switch status {
+	case "missing":
+		c.Missing++
+	case "changed":
+		c.Changed++
+	case "unverified":
+		c.Unverified++
+	}
 	if status == "unverified" {
 		r.Complete = false
 	}
-	r.Findings = append(r.Findings, Finding{status, kind, item, detail})
+	r.Coverage[kind] = c
+	r.Findings = append(r.Findings, Finding{status, kind, item, detail, sourceURL, targetURL})
+}
+
+func (r *Report) checked(kind string, n int) {
+	c := r.Coverage[kind]
+	c.Compared += n
+	r.Coverage[kind] = c
 }
 
 func sides[T any](r *Report, kind, item string, source, target func() (T, error)) (T, T, bool) {
@@ -80,25 +117,82 @@ func sides[T any](r *Report, kind, item string, source, target func() (T, error)
 	return a, b, errA == nil && errB == nil
 }
 
-func audit(ctx context.Context, source, target repository, hashAssets bool) Report {
-	r := Report{Source: source.name(), Target: target.name(), Complete: true, AssetCheck: "name and size", Findings: []Finding{}}
-	if hashAssets {
+type auditOptions struct {
+	HashAssets bool
+	RefsOnly   bool
+	Reverse    bool
+	Refs       []string
+	Mapping    mappings
+	LFS        lfsOptions
+}
+
+func newReport(source, target string) Report {
+	return Report{Source: source, Target: target, Complete: true, AssetCheck: "name and size", Findings: []Finding{}, Coverage: map[string]Coverage{}}
+}
+
+func audit(ctx context.Context, source, target repository, options auditOptions) Report {
+	r := newReport(source.name(), target.name())
+	if options.HashAssets {
 		r.AssetCheck = "name and SHA-256"
 	}
-	a, b, ok := sides(&r, "git", "branches and tags", func() (map[string]string, error) { return source.refs(ctx) }, func() (map[string]string, error) { return target.refs(ctx) })
+	if options.RefsOnly {
+		r.AssetCheck = "out of scope"
+	}
+	refScope := "all source branches and tags"
+	if len(options.Refs) > 0 {
+		refScope = strings.Join(options.Refs, ", ")
+	}
+	r.Coverage["ref"] = Coverage{Scope: refScope}
+	left, right := source, target
+	if options.Reverse {
+		left, right = right, left
+	}
+	a, b, ok := sides(&r, "ref", "branches and tags", func() (map[string]string, error) { return source.refs(ctx) }, func() (map[string]string, error) { return target.refs(ctx) })
 	if ok {
+		if options.Reverse {
+			a, b = b, a
+		}
+		wanted := map[string]bool{}
+		for _, ref := range options.Refs {
+			wanted[ref] = true
+			if _, exists := a[ref]; !exists {
+				r.add("unverified", "ref", ref, "requested ref is absent from "+left.name())
+			}
+		}
 		for ref, sha := range a {
+			if len(wanted) > 0 && !wanted[ref] {
+				continue
+			}
 			other, exists := b[ref]
 			switch {
 			case !exists:
-				r.add("missing", "ref", ref, "absent from Forgejo")
+				r.add("missing", "ref", ref, "absent from "+right.name())
 			case sha != other:
-				r.add("changed", "ref", ref, fmt.Sprintf("GitHub %s, Forgejo %s", sha, other))
+				r.add("changed", "ref", ref, fmt.Sprintf("%s %s, %s %s", left.name(), sha, right.name(), other))
+			}
+			if exists {
+				r.checked("ref", 1)
 			}
 		}
 	}
-	compareIssues(ctx, &r, source, target)
-	compareReleases(ctx, &r, source, target, hashAssets)
+	for kind, scope := range map[string]string{
+		"issue": "open and closed issues", "comment": "issue discussion bodies", "pr": "open, closed and merged pull requests",
+		"pr-comment": "top-level pull request discussion bodies", "review": "review summaries and inline review anchors are out of scope",
+		"release": "published releases", "asset": r.AssetCheck, "lfs": "out of scope",
+	} {
+		if options.RefsOnly {
+			scope = "out of scope"
+		}
+		r.Coverage[kind] = Coverage{Scope: scope}
+	}
+	if !options.RefsOnly {
+		compareIssues(ctx, &r, source, target, options.Mapping.Issues)
+		comparePulls(ctx, &r, source, target, options.Mapping.Pulls)
+		compareReleases(ctx, &r, source, target, options.HashAssets)
+		if options.LFS.Mode != "" {
+			compareLFS(ctx, &r, source, target, options.LFS)
+		}
+	}
 	sort.Slice(r.Findings, func(i, j int) bool {
 		a, b := r.Findings[i], r.Findings[j]
 		if a.Kind != b.Kind {
@@ -121,67 +215,51 @@ func normalize(body string) string {
 
 type issueKey struct{ title, body string }
 
-func keyFor(issue Issue) issueKey { return issueKey{normalize(issue.Title), normalize(issue.Body)} }
+func textDigest(text, captured string) string {
+	if captured != "" {
+		return captured
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(normalize(text))))
+}
 
-func compareIssues(ctx context.Context, r *Report, source, target repository) {
-	a, b, ok := sides(r, "issues", "issue inventory", func() ([]Issue, error) { return source.issues(ctx) }, func() ([]Issue, error) { return target.issues(ctx) })
-	if !ok {
-		return
-	}
-	sourceCounts := map[issueKey]int{}
-	targetIndex := map[issueKey][]Issue{}
-	targetTitles := map[string]bool{}
-	for _, issue := range a {
-		sourceCounts[keyFor(issue)]++
-	}
-	for _, issue := range b {
-		key := keyFor(issue)
-		targetIndex[key] = append(targetIndex[key], issue)
-		targetTitles[key.title] = true
-	}
-	for _, issue := range a {
-		label := fmt.Sprintf("#%d %q", issue.Number, issue.Title)
-		key := keyFor(issue)
-		candidates := targetIndex[key]
-		switch {
-		case len(candidates) == 0 && targetTitles[key.title]:
-			r.add("unverified", "issue", label, "same title exists, but no exact body match")
-		case len(candidates) == 0:
-			r.add("missing", "issue", label, "no matching title and body in Forgejo")
-		case len(candidates) != 1 || sourceCounts[key] != 1:
-			r.add("unverified", "issue", label, "duplicate title and body prevent a unique match")
-		default:
-			other := candidates[0]
-			if issue.State != other.State {
-				r.add("changed", "issue", label, fmt.Sprintf("GitHub state %s, Forgejo #%d state %s", issue.State, other.Number, other.State))
-			}
-			compareComments(ctx, r, label, source, target, issue.Number, other.Number)
-		}
+func keyFor(issue Issue) issueKey {
+	return issueKey{textDigest(issue.Title, issue.TitleDigest), textDigest(issue.Body, issue.BodyDigest)}
+}
+
+func compareIssues(ctx context.Context, r *Report, source, target repository, mapping map[int]int) {
+	a, b, ok := sides(r, "issue", "issue inventory", func() ([]Issue, error) { return source.issues(ctx) }, func() ([]Issue, error) { return target.issues(ctx) })
+	if ok {
+		compareThreads(ctx, r, source, target, "issue", asIssues(a), asIssues(b), mapping)
+	} else {
+		r.add("unverified", "comment", "issue discussion inventory", "issue inventory is incomplete")
 	}
 }
 
-func compareComments(ctx context.Context, r *Report, label string, source, target repository, sourceID, targetID int) {
-	a, b, ok := sides(r, "comment", label, func() ([]Comment, error) { return source.comments(ctx, sourceID) }, func() ([]Comment, error) { return target.comments(ctx, targetID) })
+func compareComments(ctx context.Context, r *Report, label string, source, target repository, sourceID, targetID int, kind, sourceLink, targetLink string) {
+	a, b, ok := sides(r, kind, label, func() ([]Comment, error) { return source.comments(ctx, sourceID) }, func() ([]Comment, error) { return target.comments(ctx, targetID) })
 	if !ok {
 		return
 	}
 	counts := map[string]int{}
 	for _, comment := range b {
-		counts[normalize(comment.Body)]++
+		counts[textDigest(comment.Body, comment.BodyDigest)]++
 	}
 	for _, comment := range a {
-		body := normalize(comment.Body)
+		body := textDigest(comment.Body, comment.BodyDigest)
 		if counts[body] == 0 {
-			r.add("missing", "comment", label, fmt.Sprintf("GitHub comment %d has no body match on Forgejo #%d", comment.ID, targetID))
+			link := sourceLink + fmt.Sprintf("#issuecomment-%d", comment.ID)
+			r.evidence("missing", kind, label, fmt.Sprintf("GitHub comment %d has no body match on Forgejo #%d", comment.ID, targetID), link, targetLink)
 			continue
 		}
 		counts[body]--
+		r.checked(kind, 1)
 	}
 }
 
 func compareReleases(ctx context.Context, r *Report, source, target repository, hashAssets bool) {
 	a, b, ok := sides(r, "release", "release inventory", func() ([]Release, error) { return source.releases(ctx) }, func() ([]Release, error) { return target.releases(ctx) })
 	if !ok {
+		r.add("unverified", "asset", "release attachment inventory", "release inventory is incomplete")
 		return
 	}
 	targetIndex := map[string][]Release{}
@@ -199,6 +277,7 @@ func compareReleases(ctx context.Context, r *Report, source, target repository, 
 		case 0:
 			r.add("missing", "release", release.Tag, "no published release for this tag on Forgejo")
 		case 1:
+			r.checked("release", 1)
 			compareAssets(ctx, r, source, target, release, matches[0], hashAssets)
 		default:
 			r.add("unverified", "release", release.Tag, "multiple destination releases share this tag")
@@ -232,10 +311,16 @@ func compareAssets(ctx context.Context, r *Report, source, target repository, a,
 			if ok && x != y {
 				r.add("changed", "asset", label, "SHA-256 differs")
 			}
+			if ok {
+				r.checked("asset", 1)
+			}
 		case asset.Size == nil || matches[0].Size == nil:
 			r.add("unverified", "asset", label, "API did not supply the asset size")
 		case *asset.Size != *matches[0].Size:
+			r.checked("asset", 1)
 			r.add("changed", "asset", label, fmt.Sprintf("GitHub %d bytes, Forgejo %d bytes", *asset.Size, *matches[0].Size))
+		default:
+			r.checked("asset", 1)
 		}
 	}
 }

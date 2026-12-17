@@ -21,11 +21,11 @@ func TestDemo(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
 		t.Fatal(err)
 	}
-	if !r.Complete || !r.Demo || len(r.Findings) != 4 {
+	if !r.Complete || !r.Demo || len(r.Findings) != 5 {
 		t.Fatalf("unexpected report: %+v", r)
 	}
 	for i, want := range []struct{ kind, status string }{
-		{"asset", "changed"}, {"asset", "missing"}, {"comment", "missing"}, {"ref", "missing"},
+		{"asset", "changed"}, {"asset", "missing"}, {"comment", "missing"}, {"pr-comment", "missing"}, {"ref", "missing"},
 	} {
 		if got := r.Findings[i]; got.Kind != want.kind || got.Status != want.status {
 			t.Errorf("finding %d: %+v", i, got)
@@ -42,6 +42,7 @@ func (r remoteWithRefs) refs(context.Context) (map[string]string, error) { retur
 
 func TestComparisonWithHTTP(t *testing.T) {
 	source, _ := demoRepos()
+	source.pullList = nil
 	var failComments atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fake-test-token" {
@@ -57,7 +58,7 @@ func TestComparisonWithHTTP(t *testing.T) {
 		case r.URL.Path == "/forge/api/v1/repos/test/atlas/issues" && page == "2":
 			fmt.Fprint(w, `[{"number":2,"title":"Document installation","body":"Add Linux steps.","state":"open"}]`)
 		case strings.HasSuffix(r.URL.Path, "/issues/2/comments") && failComments.Load():
-			w.WriteHeader(http.StatusTooManyRequests)
+			w.WriteHeader(http.StatusServiceUnavailable)
 		case strings.HasSuffix(r.URL.Path, "/issues/2/comments") && page == "":
 			fmt.Fprint(w, `[{"id":201,"body":"Linux steps added."}]`)
 		case strings.HasSuffix(r.URL.Path, "/releases") && page == "1":
@@ -76,13 +77,13 @@ func TestComparisonWithHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := remoteWithRefs{live, source.gitRefs}
-	report := audit(context.Background(), source, target, true)
+	report := audit(context.Background(), source, target, auditOptions{HashAssets: true})
 	if !report.Complete || len(report.Findings) != 3 || report.Findings[0].Status != "changed" || report.Findings[2].Kind != "comment" {
 		t.Fatalf("unexpected HTTP comparison: %+v", report)
 	}
 	failComments.Store(true)
-	report = audit(context.Background(), source, target, true)
-	if report.Complete || len(report.Findings) != 3 || report.Findings[2].Status != "unverified" || !strings.Contains(report.Findings[2].Detail, "429") {
+	report = audit(context.Background(), source, target, auditOptions{HashAssets: true})
+	if report.Complete || len(report.Findings) != 3 || report.Findings[2].Status != "unverified" || !strings.Contains(report.Findings[2].Detail, "503") {
 		t.Fatalf("partial HTTP comparison: %+v", report)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +25,7 @@ type remote struct {
 	github bool
 	token  string
 	http   *http.Client
+	limits map[string]rateLimit
 }
 
 var pathComponent = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -72,7 +75,7 @@ func newRemote(raw string, github bool, token string) (*remote, error) {
 		}
 		return nil
 	}}
-	return &remote{repo: u, api: api, github: github, token: token, http: client}, nil
+	return &remote{repo: u, api: api, github: github, token: token, http: client, limits: map[string]rateLimit{}}, nil
 }
 
 func sameOrigin(a, b *url.URL) bool {
@@ -113,15 +116,102 @@ func (r *remote) refs(ctx context.Context) (map[string]string, error) {
 }
 
 func (r *remote) get(ctx context.Context, endpoint, accept string, authorize bool) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	headers := http.Header{"Accept": []string{accept}}
+	if authorize && r.token != "" {
+		headers.Set("Authorization", "Bearer "+r.token)
+	}
+	return r.request(ctx, http.MethodGet, endpoint, headers, nil)
+}
+
+type rateLimit struct {
+	status int
+	until  time.Time
+}
+
+func (l rateLimit) Error() string {
+	return fmt.Sprintf("HTTP %d rate limit; retry after %s", l.status, l.until.UTC().Format(time.RFC3339))
+}
+
+func parseRateLimit(res *http.Response, now time.Time, attempt int, secondary bool) (rateLimit, bool) {
+	retry := res.Header.Get("Retry-After")
+	exhausted := res.Header.Get("X-RateLimit-Remaining") == "0"
+	if res.StatusCode != 429 && (res.StatusCode != 403 || retry == "" && !exhausted && !secondary) {
+		return rateLimit{}, false
+	}
+	until := now.Add(time.Minute * time.Duration(1<<attempt))
+	if seconds, err := strconv.ParseInt(retry, 10, 32); err == nil && seconds >= 0 {
+		until = now.Add(time.Duration(seconds) * time.Second)
+	} else if stamp, err := http.ParseTime(retry); err == nil {
+		until = stamp
+	} else if epoch, err := strconv.ParseInt(res.Header.Get("X-RateLimit-Reset"), 10, 64); exhausted && err == nil && time.Unix(epoch, 0).After(now) {
+		until = time.Unix(epoch, 0)
+	}
+	return rateLimit{res.StatusCode, until}, true
+}
+
+func (r *remote) request(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (*http.Response, error) {
+	reqURL, err := url.Parse(endpoint)
+	if err != nil || !allowedURL(reqURL) {
+		return nil, fmt.Errorf("invalid HTTP endpoint")
+	}
+	origin := reqURL.Scheme + "://" + reqURL.Host
+	budget := time.Now().Add(30 * time.Second)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(budget) {
+		budget = deadline
+	}
+	for attempt := 0; ; attempt++ {
+		if limit, ok := r.limits[origin]; ok {
+			if limit.until.After(budget) {
+				return nil, limit
+			}
+			if delay := time.Until(limit.until); delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			delete(r.limits, origin)
+		}
+		res, err := r.send(ctx, method, endpoint, headers, body)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode == http.StatusOK {
+			return res, nil
+		}
+		secondary := false
+		if r.github && res.StatusCode == http.StatusForbidden &&
+			res.Header.Get("Retry-After") == "" && res.Header.Get("X-RateLimit-Remaining") != "0" {
+			var reply struct{ Message string }
+			if json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&reply) == nil {
+				secondary = strings.Contains(strings.ToLower(reply.Message), "secondary rate limit")
+			}
+		}
+		res.Body.Close()
+		limit, limited := parseRateLimit(res, time.Now(), attempt, secondary)
+		if !limited {
+			return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		}
+		if r.limits == nil {
+			r.limits = map[string]rateLimit{}
+		}
+		r.limits[origin] = limit
+		if attempt >= 2 || limit.until.After(budget) {
+			return nil, limit
+		}
+	}
+}
+
+func (r *remote) send(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("could not construct HTTP request")
 	}
-	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", "ForgeCheck/0.1")
-	if authorize && r.token != "" {
-		req.Header.Set("Authorization", "Bearer "+r.token)
-	}
+	req.Header = headers.Clone()
+	req.Header.Set("User-Agent", "ForgeCheck/0.2")
 	res, err := r.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -132,25 +222,28 @@ func (r *remote) get(ctx context.Context, endpoint, accept string, authorize boo
 		}
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
-	if res.StatusCode != http.StatusOK {
-		res.Body.Close()
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
-	}
 	return res, nil
 }
 
 func readArray[T any](ctx context.Context, r *remote, endpoint string) ([]T, error) {
+	items, _, err := readPage[T](ctx, r, endpoint)
+	return items, err
+}
+
+func readPage[T any](ctx context.Context, r *remote, endpoint string) ([]T, *http.Response, error) {
 	res, err := r.get(ctx, endpoint, "application/json", true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer res.Body.Close()
 	var batch []T
 	if err := json.NewDecoder(res.Body).Decode(&batch); err != nil || batch == nil {
-		return nil, fmt.Errorf("expected a JSON array")
+		return nil, nil, fmt.Errorf("expected a JSON array")
 	}
-	return batch, nil
+	return batch, res, nil
 }
+
+var nextLink = regexp.MustCompile(`<([^>]+)>\s*;\s*rel="next"`)
 
 func list[T any](ctx context.Context, r *remote, path, query string, identity func(T) int64) ([]T, error) {
 	limitKey := "limit"
@@ -159,9 +252,13 @@ func list[T any](ctx context.Context, r *remote, path, query string, identity fu
 	}
 	var items []T
 	seen := map[int64]bool{}
+	next := ""
 	for page := 1; page <= 10000; page++ {
 		endpoint := fmt.Sprintf("%s%s?%s=50&page=%d%s", r.api, path, limitKey, page, query)
-		batch, err := readArray[T](ctx, r, endpoint)
+		if next != "" {
+			endpoint = next
+		}
+		batch, res, err := readPage[T](ctx, r, endpoint)
 		if err != nil {
 			return nil, fmt.Errorf("%s page %d: %w", path, page, err)
 		}
@@ -176,6 +273,18 @@ func list[T any](ctx context.Context, r *remote, path, query string, identity fu
 			seen[id] = true
 		}
 		items = append(items, batch...)
+		if r.github {
+			match := nextLink.FindStringSubmatch(strings.Join(res.Header.Values("Link"), ","))
+			if match == nil {
+				return items, nil
+			}
+			u, err := res.Request.URL.Parse(match[1])
+			api, _ := url.Parse(r.api)
+			if err != nil || !allowedURL(u) || !sameOrigin(u, api) || u.Fragment != "" || u.String() == endpoint {
+				return nil, fmt.Errorf("%s page %d: invalid next page link", path, page)
+			}
+			next = u.String()
+		}
 	}
 	return nil, fmt.Errorf("%s exceeded the pagination limit", path)
 }
