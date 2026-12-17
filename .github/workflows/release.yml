@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: stable
+          cache: false
+      - run: go test ./...
+      - name: Build archives
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              name="forgecheck-$GITHUB_REF_NAME-$os-$arch"
+              stage="$(mktemp -d)"
+              binary=forgecheck
+              if [[ "$os" == windows ]]; then
+                binary=forgecheck.exe
+              fi
+              GOOS="$os" GOARCH="$arch" go build -trimpath -o "$stage/$binary" .
+              cp LICENSE "$stage/"
+              if [[ "$os" == windows ]]; then
+                (cd "$stage" && zip -q "$GITHUB_WORKSPACE/dist/$name.zip" "$binary" LICENSE)
+              else
+                tar -czf "dist/$name.tar.gz" -C "$stage" "$binary" LICENSE
+              fi
+            done
+          done
+          (cd dist && sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt)
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          notes=".github/release-notes/$tag.md"
+          if draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            args=(--generate-notes)
+            if [[ -f "$notes" ]]; then
+              args=(--notes-file "$notes")
+            fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "ForgeCheck $tag" "${args[@]}"
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
